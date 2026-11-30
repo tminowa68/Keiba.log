@@ -9971,9 +9971,21 @@ def family_index():
         return None
 
     # --- Horsesシート・Sireシート・Damシートの馬をひとつの候補リストにまとめる ---
-    # （同名馬がHorsesシートに既に登録済みの場合はそちらを優先し、Sire/Damシート側の重複は無視する）
-    existing_names = set()
+    # （同名・同生年の馬がHorsesシートに既に登録済みの場合はそちらを優先し、Sire/Damシート側の重複は無視する。
+    #   生年が違う同名馬（例：Damシートの外国の繁殖牝馬と、Horsesシートの同名の競走馬）は別馬として両方残す）
+    existing_names = {}   # 照合用の馬名 → その名前の馬の生年の集合（生年不明は0）
     candidates = []
+
+    def _is_duplicate(nm, birth_str):
+        years = existing_names.get(canon(nm))
+        if years is None:
+            return False
+        year = extract_year(str(birth_str or '').strip()) or 0
+        # どちらかの生年が不明なら同じ馬とみなす
+        return (not year) or (0 in years) or (year in years)
+
+    def _register(nm, birth_str):
+        existing_names.setdefault(canon(nm), set()).add(extract_year(str(birth_str or '').strip()) or 0)
 
     for h in all_horses:
         if len(h) <= H_DAM or not h[H_NAME]:
@@ -9981,7 +9993,7 @@ def family_index():
         nm = h[H_NAME].strip()
         if not nm:
             continue
-        existing_names.add(canon(nm))
+        _register(nm, h[H_BIRTH])
 
         def _blank(idx, row=h):
             return len(row) > idx and (row[idx] is None or str(row[idx]).strip() == '')
@@ -10000,9 +10012,9 @@ def family_index():
 
     for r in sire_records:
         nm = str(r.get('馬名', '')).strip()
-        if not nm or canon(nm) in existing_names:
+        if not nm or _is_duplicate(nm, r.get('生年月日', '')):
             continue
-        existing_names.add(canon(nm))
+        _register(nm, r.get('生年月日', ''))
         candidates.append({
             'name': nm,
             'gender': '牡',
@@ -10017,9 +10029,9 @@ def family_index():
 
     for r in dam_records:
         nm = str(r.get('馬名', '')).strip()
-        if not nm or canon(nm) in existing_names:
+        if not nm or _is_duplicate(nm, r.get('生年月日', '')):
             continue
-        existing_names.add(canon(nm))
+        _register(nm, r.get('生年月日', ''))
         candidates.append({
             'name': nm,
             'gender': '牝',
@@ -10086,6 +10098,10 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
             for c in opts:
                 if c['birth_year'] == birth_year:
                     return c
+            # 生年が合う馬がいなければ、生年不明の馬だけを候補にする（同名の別馬の父・状態を表示しないため）
+            opts = [c for c in opts if not c['birth_year']]
+            if not opts:
+                return None
         return opts[0]
 
     def _make_row(relation, name, gender, birth_year, sire_disp, status, has_url, has_alert, linkable,
