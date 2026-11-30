@@ -3593,19 +3593,22 @@ REMOVED_TRANSFER_SHEET = "削除した転厩"   # 削除した記録の控え
 def redundant_transfer_rows(rows):
     """1頭の転厩の記録 [(行番号, 行)] のうち、削除するものの行番号の集合。
     古い順にたどり、転厩元が直前の転厩先（その時の厩舎）と違う記録のうち、それより前（同じ日を含む）の
-    ほかの記録をつなぐと、同じ転厩元から同じ転厩先になるものを削除する（つなげない記録は残す）"""
+    ほかの記録をつなぐと、同じ転厩元から同じ転厩先になるものを削除する（つなげない記録は残す）。
+    また、それより前（同じ日を含む）に同じ転厩元・転厩先の記録があり、すでにその転厩先にいる時の「仮」の記録
+    （レースの結果から推定した日付の重複）も削除する"""
     transfers = []
     for i, r in rows:
         r = list(r) + [''] * len(CHANGES_COLUMNS)
         d = parse_full_date(r[C_DATE])
         old, new = _trainer_key(r[C_OLD]), _trainer_key(r[C_NEW])
         if r[C_TYPE] == '転厩' and d and old and new and old != new:
-            transfers.append((d, i, old, new))
-    transfers.sort(key=lambda t: (t[0], t[1]))
+            transfers.append((d, i, old, new, r[C_TENTATIVE].strip() == '仮'))
+    # 同じ日なら確定の記録を先にする（仮の方を重複として削除するため）
+    transfers.sort(key=lambda t: (t[0], t[4], t[1]))
 
     def connected(skip, start, goal, until):
         """skip 以外の until 以前の記録を2件以上つないで start から goal に行けるか"""
-        edges = [t for t in transfers if t[1] != skip and t[0] <= until]
+        edges = [t[:4] for t in transfers if t[1] != skip and t[0] <= until]
         frontier = [(start, 0)]
         seen = {start}
         while frontier:
@@ -3622,10 +3625,15 @@ def redundant_transfer_rows(rows):
 
     remove = set()
     current = None
-    for d, i, old, new in transfers:
+    seen_moves = set()
+    for d, i, old, new, tentative in transfers:
         if current is not None and old != current and connected(i, old, new, d):
             remove.add(i)
             continue
+        if tentative and current == new and (old, new) in seen_moves:
+            remove.add(i)
+            continue
+        seen_moves.add((old, new))
         current = new
     return remove
 
