@@ -8793,6 +8793,12 @@ def update_horse():
                         ws.update(range_name=f'{reg_col}1', values=[[HORSE_COLUMNS[H_REGISTRATION]]])
                     # update_acell は数値として解釈されるため、他の日付と同じく文字列のまま書き込む
                     ws.update(f'{reg_col}{i+1}', [[registration_str]])
+                # 放牧／入厩を手で切り替えた場合も、放牧入厩シートに記録する（出走履歴に放牧・入厩の日付を出すため）
+                if status != old_status:
+                    try:
+                        record_pasture_change(sh, new_name, old_status.strip(), status, today8())
+                    except Exception as e:
+                        print(f"放牧入厩シートへの記録エラー: {e}")
                 record_cancel_date_from_url(sh, new_name, jra_url)
                 break
         return redirect(f"/horse/{new_name}")
