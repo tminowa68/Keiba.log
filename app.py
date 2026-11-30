@@ -8801,6 +8801,12 @@ def update_horse():
                         ws.update(range_name=f'{reg_col}1', values=[[HORSE_COLUMNS[H_REGISTRATION]]])
                     # update_acell は数値として解釈されるため、他の日付と同じく文字列のまま書き込む
                     ws.update(f'{reg_col}{i+1}', [[registration_str]])
+                # 放牧／入厩を手で切り替えた場合も、放牧入厩シートに記録する（出走履歴に放牧・入厩の日付を出すため）
+                if status != old_status:
+                    try:
+                        record_pasture_change(sh, new_name, old_status.strip(), status, today8())
+                    except Exception as e:
+                        print(f"放牧入厩シートへの記録エラー: {e}")
                 record_cancel_date_from_url(sh, new_name, jra_url)
                 break
         return redirect(f"/horse/{new_name}")
@@ -9979,9 +9985,21 @@ def family_index():
         return None
 
     # --- Horsesシート・Sireシート・Damシートの馬をひとつの候補リストにまとめる ---
-    # （同名馬がHorsesシートに既に登録済みの場合はそちらを優先し、Sire/Damシート側の重複は無視する）
-    existing_names = set()
+    # （同名・同生年の馬がHorsesシートに既に登録済みの場合はそちらを優先し、Sire/Damシート側の重複は無視する。
+    #   生年が違う同名馬（例：Damシートの外国の繁殖牝馬と、Horsesシートの同名の競走馬）は別馬として両方残す）
+    existing_names = {}   # 照合用の馬名 → その名前の馬の生年の集合（生年不明は0）
     candidates = []
+
+    def _is_duplicate(nm, birth_str):
+        years = existing_names.get(canon(nm))
+        if years is None:
+            return False
+        year = extract_year(str(birth_str or '').strip()) or 0
+        # どちらかの生年が不明なら同じ馬とみなす
+        return (not year) or (0 in years) or (year in years)
+
+    def _register(nm, birth_str):
+        existing_names.setdefault(canon(nm), set()).add(extract_year(str(birth_str or '').strip()) or 0)
 
     for h in all_horses:
         if len(h) <= H_DAM or not h[H_NAME]:
@@ -9989,7 +10007,7 @@ def family_index():
         nm = h[H_NAME].strip()
         if not nm:
             continue
-        existing_names.add(canon(nm))
+        _register(nm, h[H_BIRTH])
 
         def _blank(idx, row=h):
             return len(row) > idx and (row[idx] is None or str(row[idx]).strip() == '')
@@ -10008,9 +10026,9 @@ def family_index():
 
     for r in sire_records:
         nm = str(r.get('馬名', '')).strip()
-        if not nm or canon(nm) in existing_names:
+        if not nm or _is_duplicate(nm, r.get('生年月日', '')):
             continue
-        existing_names.add(canon(nm))
+        _register(nm, r.get('生年月日', ''))
         candidates.append({
             'name': nm,
             'gender': '牡',
@@ -10025,9 +10043,9 @@ def family_index():
 
     for r in dam_records:
         nm = str(r.get('馬名', '')).strip()
-        if not nm or canon(nm) in existing_names:
+        if not nm or _is_duplicate(nm, r.get('生年月日', '')):
             continue
-        existing_names.add(canon(nm))
+        _register(nm, r.get('生年月日', ''))
         candidates.append({
             'name': nm,
             'gender': '牝',
@@ -10053,6 +10071,42 @@ def family_index():
         c['parent_disp'] = parent_disp
         c['parent_key'] = canon(parent_disp)
         c['granddam_key'] = canon(resolve_granddam_of(target_dam, c['birth_year'])) if target_dam else ''
+
+    # --- 直接の母を（馬名, 生年）で特定する：同名の別馬を母として取り違えないようにする ---
+    # 生年が特定できないときは生年を0（不明）にし、馬名だけで照合する（以前と同じ扱い）
+    def resolve_parent_id(dam_field, child_year):
+        disp, mother, year = split_dam_annotation(dam_field)
+        if not disp:
+            return None
+        key = canon(disp)
+        if year:
+            return (key, year)
+        opts = by_name.get(key, [])
+        mares = [o for o in opts if o['gender'] not in ('牡', 'せん')]
+        opts = mares or opts
+        if mother:
+            opts = [o for o in opts
+                    if canon(split_dam_annotation(o['dam_field'])[0]) == canon(mother)] or opts
+        if child_year:
+            # 母は仔より3年以上前に生まれているはず（仔に最も近い年の馬を選ぶ）
+            older = [o['birth_year'] for o in opts if o['birth_year'] and child_year - o['birth_year'] >= 3]
+            if older:
+                return (key, max(older))
+            if any(o['birth_year'] for o in opts) and not any(not o['birth_year'] for o in opts):
+                # 同名の馬はいるが、どれも母になり得ない（登録されていない別馬が母）
+                return (key, -1)
+            return (key, 0)
+        years = {o['birth_year'] for o in opts}
+        return (key, years.pop()) if len(years) == 1 else (key, 0)
+
+    parent_of = {}
+    for c in candidates:
+        c['parent_id'] = resolve_parent_id(c['dam_field'], c['birth_year']) if c['dam_field'] else None
+        parent_of.setdefault((c['key'], c['birth_year']), c['parent_id'])
+    for c in candidates:
+        pid = c['parent_id']
+        gid = parent_of.get(pid) if pid and pid[1] > 0 else None
+        c['granddam_id'] = gid if gid else ((c['granddam_key'], 0) if c['granddam_key'] else None)
     index = {'candidates': candidates, 'by_name': by_name, 'canon': canon, 'canon_field': canon_field}
     _family_index_cache['index'] = (fingerprint, index)
     return index
@@ -10094,10 +10148,14 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
             for c in opts:
                 if c['birth_year'] == birth_year:
                     return c
+            # 生年が合う馬がいなければ、生年不明の馬だけを候補にする（同名の別馬の父・状態を表示しないため）
+            opts = [c for c in opts if not c['birth_year']]
+            if not opts:
+                return None
         return opts[0]
 
     def _make_row(relation, name, gender, birth_year, sire_disp, status, has_url, has_alert, linkable,
-                  is_self=False, parent_name=None, depth=0):
+                  is_self=False, parent_name=None, parent_id=None, depth=0):
         return {
             'kind': 'row',
             'relation': relation,
@@ -10112,6 +10170,7 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
             'is_self': is_self,
             'is_muted': (not is_self) and ((status == '抹消') or (not linkable)),
             'parent_name': parent_name,
+            'parent_id': parent_id,
             'depth': depth,
         }
 
@@ -10120,6 +10179,15 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
     dam_full_key, granddam_full_key, ggranddam_full_key = (
         canon_field(dam_full_name), canon_field(granddam_full_name), canon_field(ggranddam_full_name))
     dam_key, granddam_key, ggranddam_key = canon(dam_name), canon(granddam_name), canon(ggranddam_name)
+
+    def _year_ok(horse_id, year):
+        """（馬名, 生年）で特定した親が、見出しの馬（生年 year）と同じ馬とみなせるか（生年不明なら名前だけで判定）"""
+        if not horse_id or not year or horse_id[1] == 0:
+            return True
+        return horse_id[1] == year
+
+    def _is(horse_id, key, year):
+        return bool(horse_id) and horse_id[0] == key and _year_ok(horse_id, year)
 
     for c in candidates:
         target_dam = c['dam_field']
@@ -10130,7 +10198,7 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         gender = c['gender']
 
         # 1. 兄弟馬の判定（母が完全一致するか）
-        if target_dam_key == dam_full_key:
+        if target_dam_key == dam_full_key and _year_ok(c['parent_id'], dam_birth_year):
             if not horse_birth_year or not target_birth_year:
                 relation = "兄弟" if gender in ['牡', 'せん'] else "姉妹"
             elif target_birth_year < horse_birth_year:
@@ -10145,7 +10213,8 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         # 2. 伯父叔父・伯母叔母の判定（対象馬の母＝本馬の祖母、が一致するか）
         # ※ 本馬の実母自身もここに該当してしまう（祖母の子であるため）ので、実母は除外する
         # ※ 実母より年上なら伯父・伯母、年下なら叔父・叔母と表記を分ける
-        elif granddam_full_name and target_dam_key == granddam_full_key:
+        elif (granddam_full_name and target_dam_key == granddam_full_key
+              and _year_ok(c['parent_id'], granddam_birth_year)):
             if canon(c['name']) == dam_key:
                 continue
             if dam_birth_year and target_birth_year and target_birth_year < dam_birth_year:
@@ -10158,7 +10227,8 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         # 2b. 大伯父・大叔母の判定（対象馬の母＝本馬の曾祖母、が一致するか）
         # ※ 祖母自身もここに該当してしまうので除外する
         # ※ 祖母より年上なら大伯父・大伯母、年下なら大叔父・大叔母と表記を分ける
-        elif ggranddam_full_name and target_dam_key == ggranddam_full_key:
+        elif (ggranddam_full_name and target_dam_key == ggranddam_full_key
+              and _year_ok(c['parent_id'], ggranddam_birth_year)):
             if canon(c['name']) == granddam_key:
                 continue
             if granddam_birth_year and target_birth_year and target_birth_year < granddam_birth_year:
@@ -10171,27 +10241,28 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         # 3. 甥・姪／いとこ／伯従父・叔従母の判定
         elif dam_name or granddam_name or ggranddam_name:
             parent_disp_name = c['parent_disp']
-            target_granddam = c['granddam_key']
-            if target_granddam and dam_name and target_granddam == dam_key:
+            target_granddam = c['granddam_id']
+            pid = c['parent_id']
+            if dam_name and _is(target_granddam, dam_key, dam_birth_year):
                 relation = "甥" if gender in ['牡', 'せん'] else "姪"
                 nephews.append(_make_row(relation, c['name'], gender, target_birth_year, c['sire_disp'],
                                           c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                          parent_name=parent_disp_name, depth=1))
-            elif target_granddam and granddam_name and target_granddam == granddam_key:
+                                          parent_name=parent_disp_name, parent_id=pid, depth=1))
+            elif granddam_name and _is(target_granddam, granddam_key, granddam_birth_year):
                 cousins.append(_make_row("いとこ", c['name'], gender, target_birth_year, c['sire_disp'],
                                           c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                          parent_name=parent_disp_name, depth=1))
+                                          parent_name=parent_disp_name, parent_id=pid, depth=1))
             # ※ 祖母自身の子（伯父叔父・母）は、その祖母経由でも曾祖母に行き着いてしまうため、
             #   直接の親が祖母自身のものはここでは除外する（伯父叔父・母は既にテーブル2で表示済み）
-            elif (target_granddam and ggranddam_name and target_granddam == ggranddam_key
-                  and canon(parent_disp_name) != granddam_key):
+            elif (ggranddam_name and _is(target_granddam, ggranddam_key, ggranddam_birth_year)
+                  and not _is(pid, granddam_key, granddam_birth_year)):
                 if dam_birth_year and target_birth_year and target_birth_year < dam_birth_year:
                     relation = "伯従父" if gender in ['牡', 'せん'] else "伯従母"
                 else:
                     relation = "叔従父" if gender in ['牡', 'せん'] else "叔従母"
                 itoko_oji.append(_make_row(relation, c['name'], gender, target_birth_year, c['sire_disp'],
                                             c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                            parent_name=parent_disp_name, depth=1))
+                                            parent_name=parent_disp_name, parent_id=pid, depth=1))
 
     # 見出しの馬（母／祖母／曾祖母）の生年より前に生まれた馬は、同名の別馬の仔である可能性が
     # 高いため表示しない（生年が不明な場合は判定できないので残す）
@@ -10224,9 +10295,17 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
 
     # 4. 又甥・又姪（甥姪の仔）／いとこ甥・いとこ姪（いとこの仔）／はとこ（伯従父叔従母の仔）の判定
     #    ※ 甥姪・いとこ・伯従父叔従母の一覧が確定した後、それぞれを親として持つ馬を探す
-    nephew_names = {canon(n['name']) for n in nephews}
-    cousin_names = {canon(c['name']) for c in cousins}
-    itoko_oji_names = {canon(o['name']) for o in itoko_oji}
+    def _row_id(row):
+        return (canon(row['name']), row['birth_year'] if isinstance(row['birth_year'], int) else 0)
+
+    def _ids(rows):
+        return [_row_id(r) for r in rows]
+
+    def _parent_in(pid, ids):
+        """仔の母（馬名, 生年）が、一覧の馬のどれかと同じ馬とみなせるか"""
+        return any(pid[0] == k and _year_ok(pid, y) for k, y in ids)
+
+    nephew_ids, cousin_ids, itoko_oji_ids = _ids(nephews), _ids(cousins), _ids(itoko_oji)
     grand_nephews, cousin_nephews, hatoko = [], [], []
 
     for c in candidates:
@@ -10238,21 +10317,23 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         gender = c['gender']
         target_birth_year = c['birth_year']
 
-        parent_key = c['parent_key']
-        if parent_key in nephew_names:
+        pid = c['parent_id']
+        if not pid:
+            continue
+        if _parent_in(pid, nephew_ids):
             relation = "又甥" if gender in ['牡', 'せん'] else "又姪"
             grand_nephews.append(_make_row(relation, c['name'], gender, target_birth_year, c['sire_disp'],
                                             c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                            parent_name=parent_disp_name, depth=2))
-        elif parent_key in cousin_names:
+                                            parent_name=parent_disp_name, parent_id=pid, depth=2))
+        elif _parent_in(pid, cousin_ids):
             relation = "いとこ甥" if gender in ['牡', 'せん'] else "いとこ姪"
             cousin_nephews.append(_make_row(relation, c['name'], gender, target_birth_year, c['sire_disp'],
                                              c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                             parent_name=parent_disp_name, depth=2))
-        elif parent_key in itoko_oji_names:
+                                             parent_name=parent_disp_name, parent_id=pid, depth=2))
+        elif _parent_in(pid, itoko_oji_ids):
             hatoko.append(_make_row("はとこ", c['name'], gender, target_birth_year, c['sire_disp'],
                                      c['status'], c['has_url'], c['has_alert'], c['linkable'],
-                                     parent_name=parent_disp_name, depth=2))
+                                     parent_name=parent_disp_name, parent_id=pid, depth=2))
 
     grand_nephews = _not_before(grand_nephews, dam_birth_year)
     cousin_nephews = _not_before(cousin_nephews, granddam_birth_year)
@@ -10267,42 +10348,30 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         by = row.get('birth_year')
         return by if isinstance(by, int) else 9999
 
-    def _insert_with_children(base_rows, child_rows_by_parent):
+    def _is_child_of(child, row):
+        """child の母（馬名, 生年）が、表の行 row の馬と同じ馬とみなせるか"""
+        pid = child.get('parent_id')
+        if not pid:
+            return canon(child['parent_name']) == canon(row['name'])
+        k, y = _row_id(row)
+        return pid[0] == k and _year_ok(pid, y)
+
+    def _insert_with_children(base_rows, child_rows):
         """
         base_rows（本人の世代の行、あらかじめ生年順に並べたもの）の各行に、その馬を親とする子
-        （あらかじめ生年順、または既に孫まで入れ子にした行の一覧）を children として持たせる。
-        親が表示されていない子は表示しない。
+        （既に孫まで入れ子にした行を含む child_rows から、母の馬名・生年が合うもの）を、
+        生年順に children として持たせる。親が表示されていない子は表示しない。
         """
         result = []
         for row in base_rows:
             row = dict(row)
-            row['children'] = child_rows_by_parent.get(canon(row['name']), [])
+            row['children'] = sorted((ch for ch in child_rows if _is_child_of(ch, row)), key=_sort_key)
             result.append(row)
         return result
 
-    def _group_by_parent(rows):
-        """親名ごとにグループ化し、各グループ内は生年順に並べる"""
-        grouped = {}
-        for r in rows:
-            grouped.setdefault(canon(r['parent_name']), []).append(r)
-        for lst in grouped.values():
-            lst.sort(key=_sort_key)
-        return grouped
-
-    def _nest_two_generations(children_by_parent, grandchildren_by_parent):
-        """
-        children_by_parent（例：兄弟名→甥姪一覧）の各子の直下に、
-        grandchildren_by_parent（例：甥姪名→又甥又姪一覧）から該当する孫世代をネストして展開する。
-        戻り値は、そのまま_insert_with_childrenのchild_rows_by_parentとして使える形。
-        """
-        expanded = {}
-        for parent_name, children in children_by_parent.items():
-            scoped_grandchildren = {
-                canon(child['name']): grandchildren_by_parent[canon(child['name'])]
-                for child in children if canon(child['name']) in grandchildren_by_parent
-            }
-            expanded[parent_name] = _insert_with_children(children, scoped_grandchildren)
-        return expanded
+    def _nest_two_generations(children, grandchildren):
+        """子世代の各行の直下に、その馬を母とする孫世代の行を入れ子にした、子世代の行の一覧を返す"""
+        return _insert_with_children(children, grandchildren)
 
     # --- テーブル1：母（見出し） → 兄弟馬・本馬（仔がいれば直下に甥姪、孫がいればさらに直下に又甥又姪） ---
     own_row = _make_row('本馬', horse_name, horse_gender, horse_birth_year, horse_sire_disp,
@@ -10310,7 +10379,7 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
     siblings_and_self = siblings + [own_row]
     siblings_and_self.sort(key=_sort_key)
 
-    nephews_by_sibling = _nest_two_generations(_group_by_parent(nephews), _group_by_parent(grand_nephews))
+    nephews_by_sibling = _nest_two_generations(nephews, grand_nephews)
 
     def _table(relation, name, birth_year, rows):
         # 「からの3代子孫」はスマホで改行できるようテンプレート側で付ける
@@ -10333,9 +10402,8 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
         tier2.sort(key=_sort_key)
 
         # 母自身の子（＝本馬の兄弟）はテーブル1で既に表示済みのため、いとことしては差し込まない
-        cousins_by_parent = _group_by_parent(cousins)
-        cousins_by_parent.pop(dam_key, None)
-        cousins_by_uncle = _nest_two_generations(cousins_by_parent, _group_by_parent(cousin_nephews))
+        cousins_by_uncle = _nest_two_generations(
+            [r for r in cousins if not _is(r['parent_id'], dam_key, dam_birth_year)], cousin_nephews)
 
         table2.append(_table('祖母', granddam_name, granddam_birth_year,
                              _insert_with_children(tier2, cousins_by_uncle)))
@@ -10357,9 +10425,8 @@ def compute_family_tables(horse_name, horse_gender, horse_birth_year, horse_sire
             tier3.sort(key=_sort_key)
 
             # 祖母自身の子（＝伯父叔父・母）はテーブル2で既に表示済みのため、伯従父叔従母としては差し込まない
-            itoko_oji_by_parent = _group_by_parent(itoko_oji)
-            itoko_oji_by_parent.pop(granddam_key, None)
-            itoko_oji_by_great_uncle = _nest_two_generations(itoko_oji_by_parent, _group_by_parent(hatoko))
+            itoko_oji_by_great_uncle = _nest_two_generations(
+                [r for r in itoko_oji if not _is(r['parent_id'], granddam_key, granddam_birth_year)], hatoko)
 
             table2.append(_table('曾祖母', ggranddam_name, ggranddam_birth_year,
                                  _insert_with_children(tier3, itoko_oji_by_great_uncle)))
