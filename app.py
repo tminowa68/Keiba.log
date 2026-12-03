@@ -6533,7 +6533,11 @@ def import_horses():
                 headers[idx] = HORSE_COLUMNS[idx]
         ensure_columns(ws, len(HORSE_COLUMNS))
 
-        name_to_index = {r[H_NAME]: i for i, r in enumerate(rows) if r and r[H_NAME]}
+        # 同じ馬名の馬が2頭以上いることがあるので、馬名ごとに全ての行を持っておく
+        name_to_indices = {}
+        for i, r in enumerate(rows):
+            if r and r[H_NAME]:
+                name_to_indices.setdefault(r[H_NAME], []).append(i)
 
         reg_y, reg_m = '', ''
         if registration_str:
@@ -6547,15 +6551,27 @@ def import_horses():
 
         for h in parsed_horses:
             name = h['name']
-            same = same_horse_judgement(rows[name_to_index[name]], h['birth'], h['sire'], h['dam']) \
-                if name in name_to_index else None
-            if same is False:
-                # 同じ馬名の別の馬（生年月日・父・母が違う）：Horsesシートの馬は書き換えない
+            # 同じ馬名の馬が複数いる場合は、生年月日・父・母が一致する馬を選ぶ
+            # （一致する馬がいなければ、判定できない馬（生年月日が空欄など）を選ぶ）
+            target_idx, same = None, None
+            judgements = [(i, same_horse_judgement(rows[i], h['birth'], h['sire'], h['dam']))
+                          for i in name_to_indices.get(name, [])]
+            for i, j in judgements:
+                if j is True:
+                    target_idx, same = i, True
+                    break
+            else:
+                for i, j in judgements:
+                    if j is None:
+                        target_idx, same = i, None
+                        break
+            if judgements and target_idx is None:
+                # 同じ馬名の別の馬（生年月日・父・母が違う）しかいない：Horsesシートの馬は書き換えない
                 other_horses.append(name)
                 skipped += 1
                 continue
 
-            if name not in name_to_index:
+            if target_idx is None:
                 # 新規登録：状態・URLは空欄のまま（早期登録の時期に該当する場合のみ状態を「早期」にする）
                 birth_year = date_year(h['birth']) or ''
                 status = resolve_registration_status('', birth_year, reg_y, reg_m)
@@ -6576,11 +6592,11 @@ def import_horses():
                 new_row[H_REGISTRATION] = registration_str
                 new_row[H_REG_STATUS] = status
                 rows.append(new_row)
-                name_to_index[name] = len(rows) - 1
+                name_to_indices.setdefault(name, []).append(len(rows) - 1)
                 added += 1
             else:
                 # 既存馬：空欄の項目だけ埋める（状態・URLは対象外＝既存の値を空欄にしない）
-                row = rows[name_to_index[name]]
+                row = rows[target_idx]
                 while len(row) < len(headers):
                     row.append('')
 
