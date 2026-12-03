@@ -7568,6 +7568,95 @@ def import_cancel_horses():
         return redirect('/import_horses')
 
 
+# ------------------------------------------------------------------------------
+# 抹消の確認：状態が「抹消」でないのに、現役ではなさそうな馬をJRAのページで確かめて、抹消なら直す
+# （抹消一覧の取り込み漏れや、同じ馬名の新しい馬と取り違えて状態を書き換えた昔の馬を直す）
+# ------------------------------------------------------------------------------
+def _last_race_date(row):
+    """最新レース（2019/3/3 小倉7R …）の日付（無ければ None）"""
+    m = re.match(r'^(\d{4})/(\d{1,2})/(\d{1,2})', _row_cell(row, H_LAST_RACE))
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    except ValueError:
+        return None
+
+def stale_horse_reason(row, all_rows, today=None):
+    """抹消の確認の対象になる理由（対象外なら None）。状態が「抹消」でなく、JRAのURLがある馬のうち
+      1. 最新レースが1年以上前
+      2. 同じ馬名の新しい馬がシートにいる（同じ馬名のうち最も新しく生まれた馬は対象にしない）
+      3. 出走記録が無く、生年から5年以上たっている"""
+    today = today or datetime.now().date()
+    if _row_cell(row, H_STATUS) == '抹消' or not RR.horse_id_from_url(_row_cell(row, H_JRA_URL)):
+        return None
+    last = _last_race_date(row)
+    if last and (today - last).days >= 365:
+        return f"最新レースが{last.year}年{last.month}月{last.day}日"
+    same = same_name_rows(all_rows, display_name_of_row(row))
+    if len(same) > 1 and newest_horse_row(same) is not row:
+        return '同じ馬名の新しい馬がいる'
+    birth_year = (row_birth8(row) or RR.horse_id_from_url(_row_cell(row, H_JRA_URL)))[:4]
+    if not last and birth_year.isdigit() and today.year - int(birth_year) >= 5:
+        return f"出走記録が無く{birth_year}年生まれ"
+    return None
+
+@app.route('/api/stale_horses/targets', methods=['POST'])
+@login_required
+def api_stale_horse_targets():
+    """抹消の確認の対象の馬の一覧（馬名・hid・理由）"""
+    try:
+        rows = gc.open(horse_data).worksheet("Horses").get_all_values()[1:]
+    except Exception as e:
+        return jsonify({'error': f'Horsesシートを読み込めませんでした：{e}'}), 500
+    targets = []
+    for r in rows:
+        reason = stale_horse_reason(r, rows)
+        if reason:
+            targets.append({'name': display_name_of_row(r), 'hid': horse_hid_of_row(r), 'reason': reason})
+    return jsonify({'targets': targets})
+
+@app.route('/api/stale_horses/check', methods=['POST'])
+@login_required
+def api_stale_horse_check():
+    """1頭をJRAのページで確かめ、抹消なら状態を「抹消」にして抹消シートに抹消日を記録する"""
+    data = request.get_json(silent=True) or {}
+    name, hid = str(data.get('name') or '').strip(), str(data.get('hid') or '').strip()
+    try:
+        sh = gc.open(horse_data)
+        ws = sh.worksheet("Horses")
+        values = ws.get_all_values()
+        rows = values[1:]
+        cands = same_name_rows(rows, name)
+        row = next((r for r in cands if row_matches_hid(r, hid)), None) if hid else None
+        if row is None:
+            return jsonify({'result': 'skipped', 'message': f"{name}：Horsesシートに見つかりません"})
+        if _row_cell(row, H_STATUS) == '抹消':
+            return jsonify({'result': 'skipped', 'message': f"{name}：既に抹消になっています"})
+        url = _row_cell(row, H_JRA_URL)
+        info = fetch_jra_horse_status(url)
+    except Exception as e:
+        return jsonify({'result': 'error', 'message': f"{name}：{e}"})
+    if info.get('status') != '抹消':
+        return jsonify({'result': 'active', 'message': f"{name}：現役（{info.get('status', '')}）のため変更なし"})
+
+    row_no = next(i for i, r in enumerate(rows) if r is row) + 2
+    old_status = _row_cell(row, H_STATUS) or '空欄'
+    try:
+        ws.update(range_name=f'{col_letter(H_STATUS)}{row_no}', values=[['抹消']])
+        cancel_date = info.get('cancel_date') or ''
+        recorded = False
+        ws_cancel = get_or_create_worksheet(sh, "抹消", ["年月日", "馬名"])
+        cancel_dates = [parse_full_date(r[0]) for r in ws_cancel.get_all_values()[1:] if len(r) > 1 and r[1] == name]
+        if cancel_date and not any(record_belongs_to(row, cands, d) for d in cancel_dates):
+            ws_cancel.append_row([cancel_date, name])
+            recorded = True
+    except Exception as e:
+        return jsonify({'result': 'error', 'message': f"{name}：書き込みに失敗しました（{e}）"})
+    birth = row_birth8(row)[:4]
+    label = f"{name}（{birth}年生）" if birth else name
+    note = f"、抹消シートに{format_date_jp(cancel_date)}を記録" if recorded else ''
+    return jsonify({'result': 'cancelled', 'message': f"{label}：{old_status}→抹消{note}"})
+
+
 VENUE_ORDER = ['札幌', '函館', '福島', '新潟', '東京', '中山', '中京', '京都', '阪神', '小倉']
 
 def race_sort_key(text):
