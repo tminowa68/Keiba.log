@@ -7605,12 +7605,25 @@ def _cancel_dates_of(name, row, cands, cancel_values):
     return [d for d in dates if d and record_belongs_to(row, cands, d)]
 
 def _records_after_cancel(name, row, cands, cancel_date, changes_values, pasture_values):
-    """抹消日より後の日付の、その馬の Changes・放牧入厩の記録（引退した馬には起こらないので誤りの記録）。
+    """JRAの抹消日より後の日付の、同じ馬名の新しい馬と取り違えて記録した Changes・放牧入厩の記録。
+    JRAの抹消の後に地方へ移った馬の転厩・去勢は正しい記録なので消さない。消すのは
+      ・JRAの厩舎（美浦・栗東）への転厩、馬主変更
+      ・それらと同じ日の「仮」でない去勢
+      ・放牧入厩の記録（JRAの在籍中にだけ記録する）
+    だけで、抹消日より後に再登録・再転入の記録がある馬は何も消さない。
     戻り値は (Changesの行の位置の一覧, 放牧入厩の行の位置の一覧)。位置は見出しを除いた行の番号（0から）"""
     def _after(d):
         return d and d > cancel_date and record_belongs_to(row, cands, d)
-    bad_changes = [i for i, r in enumerate(changes_values)
-                   if len(r) > C_NAME and r[C_NAME].strip() == name and _after(parse_full_date(r[C_DATE]))]
+    mine = [(i, list(r) + [''] * len(CHANGES_COLUMNS)) for i, r in enumerate(changes_values)
+            if len(r) > C_NAME and r[C_NAME].strip() == name and _after(parse_full_date(r[C_DATE]))]
+    if any(r[C_TYPE].strip() in ('再登録', '再転入') for _, r in mine):
+        return [], []
+    bad_changes = [i for i, r in mine
+                   if (r[C_TYPE].strip() == '転厩' and r[C_NEW].strip().split('・')[0] in JRA_AREAS)
+                   or r[C_TYPE].strip() == '馬主変更']
+    bad_dates = {to_date8(changes_values[i][C_DATE]) for i in bad_changes}
+    bad_changes += [i for i, r in mine if r[C_TYPE].strip() == '去勢' and not r[C_TENTATIVE].strip()
+                    and to_date8(r[C_DATE]) in bad_dates]
     bad_pasture = []
     for i, r in enumerate(pasture_values):
         r = list(r) + [''] * len(PASTURE_COLUMNS)
@@ -7627,26 +7640,15 @@ def _sheet_values_or_empty(title):
 @app.route('/api/stale_horses/targets', methods=['POST'])
 @login_required
 def api_stale_horse_targets():
-    """抹消の確認の対象の馬の一覧（馬名・hid・理由）。現役ではなさそうな馬と、
-    抹消になっているのに抹消日より後の変更・放牧入厩の記録がある馬"""
+    """抹消の確認の対象の馬の一覧（馬名・hid・理由）。状態が「抹消」でない、現役ではなさそうな馬"""
     try:
         rows = gc.open(horse_data).worksheet("Horses").get_all_values()[1:]
     except Exception as e:
         return jsonify({'error': f'Horsesシートを読み込めませんでした：{e}'}), 500
-    cancel_values = _sheet_values_or_empty("抹消")[1:]
-    changes_values = _sheet_values_or_empty("Changes")[1:]
-    pasture_values = _sheet_values_or_empty("放牧入厩")[1:]
-    recorded_names = {r[C_NAME].strip() for r in changes_values if len(r) > C_NAME} | \
-                     {r[PS_NAME].strip() for r in pasture_values if len(r) > PS_NAME}
     targets = []
     for r in rows:
         name = display_name_of_row(r)
         reason = stale_horse_reason(r, rows)
-        if not reason and _row_cell(r, H_STATUS) == '抹消' and name in recorded_names:
-            cands = same_name_rows(rows, name)
-            dates = _cancel_dates_of(name, r, cands, cancel_values)
-            if dates and any(_records_after_cancel(name, r, cands, min(dates), changes_values, pasture_values)):
-                reason = '抹消日より後の記録がある'
         if reason:
             targets.append({'name': name, 'hid': horse_hid_of_row(r), 'reason': reason})
     return jsonify({'targets': targets})
@@ -7655,8 +7657,9 @@ def api_stale_horse_targets():
 @login_required
 def api_stale_horse_check():
     """1頭をJRAのページで確かめ、抹消なら状態を「抹消」にして抹消シートに抹消日を記録する。
-    あわせて、抹消日より後の日付の Changes・放牧入厩の記録（同じ馬名の新しい馬と取り違えて記録したもの）を消し、
-    消した Changes の記録で書き換わっていた拠点・厩舎・馬主・性別を元の値（最初の記録の「旧」）に戻す"""
+    状態が「抹消」でなかった（同じ馬名の新しい馬と取り違えて書き換えられた）馬は、取り違えて記録した
+    Changes・放牧入厩の記録（_records_after_cancel）を消し、書き換わっていた拠点・厩舎・馬主・性別を元の値に戻す。
+    既に「抹消」の馬は何も変えない"""
     data = request.get_json(silent=True) or {}
     name, hid = str(data.get('name') or '').strip(), str(data.get('hid') or '').strip()
     try:
@@ -7670,24 +7673,19 @@ def api_stale_horse_check():
         row_no = next(i for i, r in enumerate(rows) if r is row) + 2
         ws_cancel = get_or_create_worksheet(sh, "抹消", ["年月日", "馬名"])
         known_dates = _cancel_dates_of(name, row, cands, ws_cancel.get_all_values()[1:])
-        was_cancelled = _row_cell(row, H_STATUS) == '抹消'
-        cancel_date = None
-        if was_cancelled and known_dates:
-            cancel_date = min(known_dates)
-        else:
-            info = fetch_jra_horse_status(_row_cell(row, H_JRA_URL))
-            if info.get('status') != '抹消':
-                return jsonify({'result': 'active', 'message': f"{name}：現役（{info.get('status', '')}）のため変更なし"})
-            cancel_date = parse_full_date(info.get('cancel_date') or '') or (min(known_dates) if known_dates else None)
+        if _row_cell(row, H_STATUS) == '抹消':
+            return jsonify({'result': 'skipped', 'message': f"{name}：既に抹消になっています"})
+        info = fetch_jra_horse_status(_row_cell(row, H_JRA_URL))
+        if info.get('status') != '抹消':
+            return jsonify({'result': 'active', 'message': f"{name}：現役（{info.get('status', '')}）のため変更なし"})
+        cancel_date = parse_full_date(info.get('cancel_date') or '') or (max(known_dates) if known_dates else None)
     except Exception as e:
         return jsonify({'result': 'error', 'message': f"{name}：{e}"})
 
     notes = []
     try:
-        updates = []
-        if not was_cancelled:
-            updates.append({'range': f'{col_letter(H_STATUS)}{row_no}', 'values': [['抹消']]})
-            notes.append(f"{_row_cell(row, H_STATUS) or '空欄'}→抹消")
+        updates = [{'range': f'{col_letter(H_STATUS)}{row_no}', 'values': [['抹消']]}]
+        notes.append(f"{_row_cell(row, H_STATUS) or '空欄'}→抹消")
         if cancel_date and not known_dates:
             ws_cancel.append_row([format_date8(cancel_date.year, cancel_date.month, cancel_date.day), name])
             notes.append(f"抹消シートに{format_date_jp(cancel_date)}を記録")
