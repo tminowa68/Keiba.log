@@ -623,12 +623,28 @@ def _fetch_jra_soup(url):
     ):
         raise ValueError("JRAの公式パソコンサイト（jra.go.jp/）のURLを入力してください。")
 
-    resp = requests.get(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; keiba.log/1.0)"},
-        timeout=10
-    )
-    resp.raise_for_status()
+    # 管理馬一覧の取り込みなどで並列に取得すると、JRAのサーバーがときどき接続をSSLエラー
+    # （TLSV1_ALERT_INTERNAL_ERROR）やタイムアウトで切るので、少し待って取り直す
+    attempts = 4
+    for i in range(attempts):
+        try:
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; keiba.log/1.0)"},
+                timeout=10
+            )
+            resp.raise_for_status()
+            break
+        except (requests.exceptions.SSLError, requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if i == attempts - 1:
+                raise RuntimeError(f"JRAのサイトに接続できませんでした（{attempts}回試行）：{type(e).__name__}") from e
+            time.sleep(1.5 * (i + 1))
+        except requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else 0
+            if status < 500 or i == attempts - 1:
+                raise
+            time.sleep(1.5 * (i + 1))
 
     html_text = resp.content.decode('cp932', errors='replace')
     return BeautifulSoup(html_text, 'html.parser')
