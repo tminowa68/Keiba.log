@@ -28,6 +28,7 @@
         <div style="margin-bottom:15px;">    
             <!-- 変更前の馬名をhiddenで送信 -->
             <input type="hidden" name="old_name" value="{{ horse[0] }}">
+            <input type="hidden" name="hid" value="{{ horse_hid or '' }}">
             <label>馬名：</label>
             <textarea name="name" placeholder="馬名" rows="1" class="auto-grow-textarea" style="width: 20ch; margin-top:5px;" required>{{ horse[0] }}</textarea>
         </div>

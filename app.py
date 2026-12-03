@@ -301,6 +301,116 @@ def display_name_of_row(row):
     b = str(row[1] or '').strip() if len(row) > 1 else ''
     return a or b
 
+# ------------------------------------------------------------------------------
+# 同じ馬名の別の馬（引退した馬の名前が後の世代で再び使われる）の区別
+#   馬は「馬名」と「hid」（JRAの馬ID。URLが無い馬は生年月日の8桁）で区別する。
+#   hid を指定しないときは、同じ馬名のうち最も新しく生まれた馬（現役の馬）を選ぶ。
+#   放牧入厩・抹消・Changes など馬名だけで記録しているシートの記録は、日付から
+#   「その日より前に生まれた馬のうち最も新しい馬」の記録とみなす。
+# ------------------------------------------------------------------------------
+def _row_cell(row, idx):
+    return str(row[idx] or '').strip() if len(row) > idx and row[idx] is not None else ''
+
+def row_birth8(row):
+    """Horsesシートの行の生年月日（YYYYMMDD。年だけなら YYYY）。不明なら空文字"""
+    parts = split_date(_row_cell(row, H_BIRTH))
+    if not parts or not parts[0]:
+        return ''
+    return re.sub(r'\D', '', format_date8(*parts)) or str(parts[0])
+
+def horse_hid_of_row(row):
+    """同じ馬名の馬を区別する値：JRAの馬ID（2014105436 など）。URLが無い馬は生年月日（YYYYMMDD）"""
+    return RR.horse_id_from_url(_row_cell(row, H_JRA_URL)) or row_birth8(row)
+
+def row_matches_hid(row, hid):
+    hid = re.sub(r'\D', '', str(hid or ''))
+    if not hid:
+        return True
+    return hid in (RR.horse_id_from_url(_row_cell(row, H_JRA_URL)), row_birth8(row))
+
+def _birth_sort_key(row):
+    return (row_birth8(row) + '00000000')[:8]
+
+def newest_horse_row(cands):
+    """同じ馬名の馬のうち、最も新しく生まれた馬（生年月日が分からない馬は古い馬とみなす。同じなら後の行）"""
+    best = None
+    for r in cands:
+        if best is None or _birth_sort_key(r) >= _birth_sort_key(best):
+            best = r
+    return best
+
+def same_name_rows(rows, name):
+    return [r for r in rows if r and row_matches_name(r, name)]
+
+def pick_horse_row(rows, name, hid=None):
+    """馬名（と hid）で Horsesシートの行を選ぶ。hid が無い・一致しないときは最も新しく生まれた馬"""
+    cands = same_name_rows(rows, name)
+    if not cands:
+        return None
+    if hid:
+        matched = [r for r in cands if row_matches_hid(r, hid)]
+        if matched:
+            return matched[0]
+    return newest_horse_row(cands)
+
+def pick_horse_index(rows, name, hid=None):
+    """pick_horse_row と同じ馬の、rows の中の位置（見つからなければ None）"""
+    row = pick_horse_row(rows, name, hid)
+    return next((i for i, r in enumerate(rows) if r is row), None) if row is not None else None
+
+def record_owner_row(cands, d):
+    """同じ馬名の馬（cands）のうち、日付 d の記録が属する馬：d より前に生まれた馬のうち最も新しい馬。
+    d が分からない・該当する馬がいないときは、最も新しく生まれた馬"""
+    if d:
+        key = d.strftime('%Y%m%d') if hasattr(d, 'strftime') else re.sub(r'\D', '', str(d))[:8]
+        older = [r for r in cands if row_birth8(r) and _birth_sort_key(r) <= key]
+        if older:
+            return newest_horse_row(older)
+    return newest_horse_row(cands)
+
+def record_belongs_to(row, cands, d):
+    """日付 d の馬名の記録が、行 row の馬のものか（同じ馬名の馬が1頭だけなら常に True）"""
+    if len(cands) <= 1:
+        return True
+    return record_owner_row(cands, d) is row
+
+def find_same_horse_index(rows, name, birth='', sire='', dam='', url=''):
+    """取り込んだ馬（馬名・生年月日・父・母・JRAのURL）と同じ馬の行を、同じ馬名の行から探す。
+    戻り値は (rows の中の位置 or None, 同じ馬名の行があったか)。
+      1. JRAの馬IDが一致する行 → 同じ馬（両方に馬IDがあって違えば別の馬）
+      2. 生年月日・父・母が一致する行 → 同じ馬（馬IDの先頭4桁は生年なので、生年が違えば別の馬）
+      3. 生年月日が空欄などで判定できない行 → 同じ馬とみなす（最も新しく生まれた馬を優先）"""
+    cands = [i for i, r in enumerate(rows) if r and row_matches_name(r, name)]
+    hid = RR.horse_id_from_url(url or '')
+    if not birth and hid[:4].isdigit():
+        birth = hid[:4]
+    for i in cands:
+        if hid and RR.horse_id_from_url(_row_cell(rows[i], H_JRA_URL)) == hid:
+            return i, True
+    matched, undecided = [], []
+    for i in cands:
+        rid = RR.horse_id_from_url(_row_cell(rows[i], H_JRA_URL))
+        if hid and rid:
+            continue   # 馬IDが違う＝別の馬
+        j = same_horse_judgement(rows[i], birth, sire, dam)
+        if j is True:
+            matched.append(i)
+        elif j is None:
+            row_birth = row_birth8(rows[i]) or rid[:4]
+            if birth and row_birth and str(birth)[:4] != row_birth[:4]:
+                continue   # 生年が違う
+            undecided.append(i)
+    for group in (matched, undecided):
+        if group:
+            best = newest_horse_row([rows[i] for i in group])
+            return next(i for i in group if rows[i] is best), True
+    return None, bool(cands)
+
+def horse_url(name, hid='', tab=None):
+    """馬のページのURL（同じ馬名の馬がいるときは hid を付ける）"""
+    url = f"/horse/{quote(str(name or ''), safe='')}" + (f"/{tab}" if tab else '')
+    return url + (f"?hid={quote(str(hid))}" if hid else '')
+
 def normalize_name_records(records):
     """get_all_records の結果で「馬名」が空欄（英字の馬）の場合は、英馬名を「馬名」として扱う"""
     for r in records:
@@ -480,6 +590,7 @@ def format_date_jp(value, weekday=False):
 
 # テンプレートから日付の分解（入力欄の初期値用）と表示用の変換（|jpdate）を使えるようにする
 app.jinja_env.globals['split_date'] = split_date
+app.jinja_env.globals['horse_url'] = horse_url
 app.jinja_env.filters['jpdate'] = format_date_jp
 
 # --- 「データ更新」の最終実行日時の記録・取得（Metaシートを使用） ---
@@ -6533,12 +6644,6 @@ def import_horses():
                 headers[idx] = HORSE_COLUMNS[idx]
         ensure_columns(ws, len(HORSE_COLUMNS))
 
-        # 同じ馬名の馬が2頭以上いることがあるので、馬名ごとに全ての行を持っておく
-        name_to_indices = {}
-        for i, r in enumerate(rows):
-            if r and r[H_NAME]:
-                name_to_indices.setdefault(r[H_NAME], []).append(i)
-
         reg_y, reg_m = '', ''
         if registration_str:
             reg_parts = split_date(registration_str)
@@ -6553,25 +6658,14 @@ def import_horses():
             name = h['name']
             # 同じ馬名の馬が複数いる場合は、生年月日・父・母が一致する馬を選ぶ
             # （一致する馬がいなければ、判定できない馬（生年月日が空欄など）を選ぶ）
-            target_idx, same = None, None
-            judgements = [(i, same_horse_judgement(rows[i], h['birth'], h['sire'], h['dam']))
-                          for i in name_to_indices.get(name, [])]
-            for i, j in judgements:
-                if j is True:
-                    target_idx, same = i, True
-                    break
-            else:
-                for i, j in judgements:
-                    if j is None:
-                        target_idx, same = i, None
-                        break
-            if judgements and target_idx is None:
-                # 同じ馬名の別の馬（生年月日・父・母が違う）しかいない：Horsesシートの馬は書き換えない
-                other_horses.append(name)
-                skipped += 1
-                continue
+            target_idx, has_same_name = find_same_horse_index(rows, name, h['birth'], h['sire'], h['dam'])
+            same = same_horse_judgement(rows[target_idx], h['birth'], h['sire'], h['dam']) \
+                if target_idx is not None else None
 
             if target_idx is None:
+                if has_same_name:
+                    # 同じ馬名の別の馬（生年月日・父・母が違う昔の馬）しかいない：昔の馬は書き換えず、別の馬として追加する
+                    other_horses.append(name)
                 # 新規登録：状態・URLは空欄のまま（早期登録の時期に該当する場合のみ状態を「早期」にする）
                 birth_year = date_year(h['birth']) or ''
                 status = resolve_registration_status('', birth_year, reg_y, reg_m)
@@ -6592,7 +6686,6 @@ def import_horses():
                 new_row[H_REGISTRATION] = registration_str
                 new_row[H_REG_STATUS] = status
                 rows.append(new_row)
-                name_to_indices.setdefault(name, []).append(len(rows) - 1)
                 added += 1
             else:
                 # 既存馬：空欄の項目だけ埋める（状態・URLは対象外＝既存の値を空欄にしない）
@@ -6665,7 +6758,7 @@ def import_horses():
         if change_msgs:
             flash("変更：" + "、".join(change_msgs))
         if other_horses:
-            flash("同じ馬名の別の馬（生年月日・父・母が違う）のため取り込んでいません：" + "、".join(other_horses))
+            flash("同じ馬名の別の馬（生年月日・父・母が違う）がいるため、別の馬として新規登録しました：" + "、".join(other_horses))
         return redirect('/import_horses')
     except Exception as e:
         flash(f'登録処理中にエラーが発生しました: {e}')
@@ -6928,7 +7021,6 @@ def import_trainer_page(html_text):
         for r in rows:
             while len(r) < len(headers):
                 r.append('')
-        name_to_index = {r[H_NAME]: i for i, r in enumerate(rows) if r and r[H_NAME]}
 
         # 一覧の全馬のリンク先をまとめて並列取得する（新規登録・空欄補完・馬主変更／去勢の判定に使う）
         def _fetch(h):
@@ -6962,7 +7054,12 @@ def import_trainer_page(html_text):
             if err is not None:
                 failed.append(f"{name}（{err}）")
 
-            if name not in name_to_index:
+            # 同じ馬名の馬が複数いる（昔の馬の名前が再び使われた）ことがあるので、JRAの馬ID・生年月日・父・母で
+            # 同じ馬の行を探す。同じ馬名の別の馬しかいなければ、別の馬として新しい行を追加する
+            info_birth = format_date8(info.get('birth_year'), info.get('birth_month'), info.get('birth_day')) if info else ''
+            idx, _ = find_same_horse_index(rows, name, info_birth, (info or {}).get('sire', ''),
+                                           (info or {}).get('dam', ''), h['url'])
+            if idx is None:
                 if not info:
                     if err is None:
                         failed.append(f"{name}（情報を取得できませんでした）")
@@ -6980,11 +7077,10 @@ def import_trainer_page(html_text):
                 new_row[H_JRA_URL] = h['url']
                 new_row[H_REG_STATUS] = new_row[H_STATUS]
                 rows.append(new_row)
-                name_to_index[name] = len(rows) - 1
                 added.append(name)
                 continue
 
-            row = rows[name_to_index[name]]
+            row = rows[idx]
 
             # 状態（I列）の更新
             current = row[H_STATUS].strip()
@@ -7349,7 +7445,21 @@ def import_cancel_horses():
         from concurrent.futures import ThreadPoolExecutor
 
         ws_cancel = get_or_create_worksheet(sh, "抹消", ["年月日", "馬名"])
-        cancel_sheet_names = {r[1] for r in ws_cancel.get_all_values()[1:] if len(r) > 1 and r[1]}
+        cancel_sheet_rows = [r for r in ws_cancel.get_all_values()[1:] if len(r) > 1 and r[1]]
+        cancel_sheet_names = {r[1] for r in cancel_sheet_rows}
+        # 同じ馬名の馬が複数いるときは、抹消の記録・抹消一覧の日付から、どの馬の抹消かを判定する
+        # （その日より前に生まれた馬のうち最も新しい馬の抹消とみなす）
+        horses_by_name = {}
+        for row in data[1:]:
+            if display_name_of_row(row):
+                horses_by_name.setdefault(display_name_of_row(row), []).append(row)
+        cancel_dates_by_name = {}
+        for r in cancel_sheet_rows:
+            cancel_dates_by_name.setdefault(r[1], []).append(parse_full_date(r[0]))
+
+        def _has_cancel_record(name, row):
+            cands = horses_by_name.get(name, [row])
+            return any(record_belongs_to(row, cands, d) for d in cancel_dates_by_name.get(name, []))
 
         cancelled, already, unregistered = [], [], []
         cancel_rows = []
@@ -7363,13 +7473,16 @@ def import_cancel_horses():
                 continue
             registered_names.add(name)
             current = row[H_STATUS].strip() if len(row) > H_STATUS else ''
-            if name not in entries:
-                if current == '抹消' and name not in cancel_sheet_names:
+            cands = horses_by_name.get(name, [row])
+            if name not in entries or not record_belongs_to(row, cands, parse_full_date(entries[name])):
+                # 抹消一覧に無い馬（同じ馬名の別の馬が抹消一覧に載っている場合も含む）
+                if current == '抹消' and not _has_cancel_record(name, row):
                     backfill_targets.append((name, row[H_JRA_URL].strip() if len(row) > H_JRA_URL else '', True))
                 continue
             date_str = entries[name]
-            if name not in cancel_sheet_names:
+            if not _has_cancel_record(name, row):
                 cancel_rows.append([date_str, name])
+                cancel_dates_by_name.setdefault(name, []).append(parse_full_date(date_str))
                 cancel_sheet_names.add(name)
             if current == '抹消':
                 already.append(name)
@@ -8793,14 +8906,17 @@ def update_horse():
         if not name_ja:
             new_name_en = (new_name or '').strip() or new_name_en
         jra_url, nar_url = split_horse_urls(request.form.get('jra_url'), request.form.get('nar_url'))
-        old_row = next((r for r in data[1:] if row_matches_name(r, old_name)), None)
+        # 同じ馬名の馬がいるときは hid（JRAの馬ID・生年月日）で編集中の馬を選ぶ
+        old_hid = (request.form.get('hid') or '').strip()
+        old_idx = pick_horse_index(data[1:], old_name, old_hid)
+        old_row = data[old_idx + 1] if old_idx is not None else None
         if old_row is not None and jra_url != (old_row[H_JRA_URL] if len(old_row) > H_JRA_URL else ''):
             kaku_error = jra_url_kaku_error(jra_url)
             if kaku_error:
                 return f"エラー：{kaku_error}", 400
 
         for i, row in enumerate(data):
-            if i > 0 and row_matches_name(row, old_name):
+            if i > 0 and old_idx is not None and i == old_idx + 1:
                 status = request.form.get('status')
                 old_status = row[H_STATUS] if len(row) > H_STATUS else ''
                 # 状態が「早期」の馬は、edit_horseでの手動編集でも「放牧」には変更できないようにする
@@ -8841,7 +8957,11 @@ def update_horse():
                         print(f"放牧入厩シートへの記録エラー: {e}")
                 record_cancel_date_from_url(sh, new_name, jra_url)
                 break
-        return redirect(f"/horse/{new_name}")
+        new_row = [''] * len(HORSE_COLUMNS)
+        new_row[H_JRA_URL], new_row[H_BIRTH] = jra_url, birth_date_str
+        # 編集した馬のほかに同じ馬名の馬がいれば、hid を付けて編集した馬のページに戻る
+        others = [r for r in same_name_rows(data[1:], new_name) if old_row is None or r is not old_row]
+        return redirect(horse_url(new_name, horse_hid_of_row(new_row) if others else ''))
     except Exception as e:
         return f"エラーが発生しました: {e}", 400
 
@@ -8880,7 +9000,9 @@ def save_change():
         ws_horses = sh.worksheet("Horses")
         horses_data = ws_horses.get_all_values()
         
-        target_idx = next((i + 1 for i, row in enumerate(horses_data) if i > 0 and row_matches_name(row, horse_name)), -1)
+        # 同じ馬名の馬がいるときは hid（JRAの馬ID・生年月日）で選ぶ（シートの行番号は1から、見出しが1行目）
+        pick = pick_horse_index(horses_data[1:], horse_name, (request.form.get('hid') or '').strip())
+        target_idx = pick + 2 if pick is not None else -1
                 
         if target_idx != -1:
             if change_type == "転厩":
@@ -8921,7 +9043,7 @@ def save_change():
     except Exception as e:
         flash(f"エラーが発生しました: {e}")
         
-    return redirect(url_for('horse_detail', name=horse_name, active_tab='profile'))
+    return redirect(horse_url(horse_name, (request.form.get('hid') or '').strip(), 'profile'))
 
 @app.route('/update_specific_parent', methods=['POST'])
 @login_required
@@ -8993,8 +9115,9 @@ def transfer_stable(name):
         target_idx = -1
         
         # 該当馬を検索し、行番号と旧厩舎情報を取得
+        pick = pick_horse_index(horses_data[1:], horse_name, (request.form.get('hid') or '').strip())
         for i, row in enumerate(horses_data):
-            if i > 0 and row_matches_name(row, horse_name):
+            if i > 0 and pick is not None and i == pick + 1:
                 target_idx = i + 1
                 old_area = row[H_AREA] if len(row) > H_AREA else ""
                 old_stable = row[H_STABLE] if len(row) > H_STABLE else ""
@@ -9020,18 +9143,26 @@ def transfer_stable(name):
 
 @app.route('/horse/<name>')
 def horse_detail_redirect(name):
-    # デフォルトはプロフィールタブへリダイレクト
-    return redirect(url_for('horse_detail', name=name, active_tab='profile'))
+    # デフォルトはプロフィールタブへリダイレクト（同じ馬名の馬を区別する hid は引き継ぐ）
+    return redirect(horse_url(name, request.args.get('hid', ''), 'profile'))
 
 @app.route('/horse/<name>/<active_tab>')
 @wait_for_sheets
 def horse_detail(name, active_tab):
+    hid = request.args.get('hid', '').strip()
     if active_tab not in ['profile', 'races']:
-        return redirect(url_for('horse_detail', name=name, active_tab='profile'))
+        return redirect(horse_url(name, hid, 'profile'))
     # 使うシートはまとめて1回の読み込みで取得する（Google Sheetsの読み込み回数を減らす）
     prefetch_horse_sheets(["Horses", "Sire", "Dam", "Changes", "放牧入厩", "抹消", "美浦", "栗東", NAR_KORYU_SHEET])
     all_horses = get_all_horses()
-    horse = next((h for h in all_horses if len(h)>0 and (h[H_NAME].strip() == name.strip() or row_matches_name(h, name))), None)
+    horse = pick_horse_row(all_horses, name, hid)
+    # 同じ馬名の別の馬（昔の馬・新しい馬）：放牧入厩・抹消・Changesの記録を日付で振り分け、画面から切り替えられるようにする
+    same_horses = same_name_rows(all_horses, name)
+    belongs = lambda d: record_belongs_to(horse, same_horses, d)
+    other_same_horses = [{'birth': row_birth8(r), 'status': _row_cell(r, H_STATUS),
+                          'url': horse_url(name, horse_hid_of_row(r), active_tab)}
+                         for r in same_horses if r is not horse]
+    hid_q = f"?hid={quote(horse_hid_of_row(horse))}" if horse is not None and len(same_horses) > 1 else ''
     # 読み込めなかった部分（その部分だけ空にして、画面は表示する）
     section_errors = []
 
@@ -9052,7 +9183,8 @@ def horse_detail(name, active_tab):
         records = horse_sheet_records("Changes")
         for r in records:
             # 該当馬の変更履歴をすべて取得（馬主変更・転厩含む）
-            if str(r.get("馬名", "")) == name and not is_same_owner_change(r.get("項目"), r.get("旧"), r.get("新")):
+            if str(r.get("馬名", "")) == name and not is_same_owner_change(r.get("項目"), r.get("旧"), r.get("新")) \
+                    and belongs(parse_full_date(str(r.get("年月日", "")))):
                 changes_history.append(r)
     except Exception:
         pass
@@ -9067,7 +9199,7 @@ def horse_detail(name, active_tab):
                     continue
                 out_date = None if r[PS_OUT_TENTATIVE].strip() == '仮' else parse_full_date(r[PS_OUT])
                 in_date = None if r[PS_IN_TENTATIVE].strip() == '仮' else parse_full_date(r[PS_IN])
-                if out_date or in_date:
+                if (out_date or in_date) and belongs(out_date or in_date):
                     pasture_history.append({'out': out_date, 'in': in_date})
         except Exception as e:
             print(f"放牧入厩シートの読み込みエラー: {e}")
@@ -9075,7 +9207,7 @@ def horse_detail(name, active_tab):
             for r in horse_sheet_values("抹消")[1:]:
                 if len(r) > 1 and r[1].strip() == name:
                     d = parse_full_date(r[0])
-                    if d:
+                    if d and belongs(d):
                         cancel_dates.append(d)
         except Exception as e:
             print(f"抹消シートの読み込みエラー: {e}")
@@ -9167,17 +9299,23 @@ def horse_detail(name, active_tab):
                            pedigree=pedigree_data,
                            changes_history=changes_history,
                            stables=get_stables_list(),
-                           active_tab=active_tab
+                           active_tab=active_tab,
+                           hid_q=hid_q,
+                           other_same_horses=other_same_horses
                            )
 
 @app.route('/edit_horse/<name>')
 @login_required
 @wait_for_sheets
 def edit_horse(name):
-    horse = next((h for h in get_all_horses() if len(h)>0 and (h[H_NAME] == name or row_matches_name(h, name))), None)
+    all_horses = get_all_horses()
+    horse = pick_horse_row(all_horses, name, request.args.get('hid', '').strip())
     if horse is None:
         raise SheetNotReady(f"Horsesシートに『{name}』が見つかりません")
-    return render_template('edit_horse.html', horse=horse, stables=get_stables_list(), current_year=datetime.now().year) if horse else ("Horse not found", 404)
+    # 同じ馬名の別の馬がいるときは、保存時にどの馬かを区別できるよう hid を渡す
+    hid = horse_hid_of_row(horse) if len(same_name_rows(all_horses, name)) > 1 else ''
+    return render_template('edit_horse.html', horse=horse, stables=get_stables_list(), current_year=datetime.now().year,
+                           horse_hid=hid)
 
 def racing_week_start(d):
     """開催週の初日（火曜日）。土日と、祝日の月曜日の開催を同じ週にまとめる"""
@@ -9722,10 +9860,12 @@ def race_detail():
     if race:
         race = dict(race, prizes=(result_race or {}).get('prizes') or [])
 
-    horses = {}
+    same_names = {}
     for h in get_all_horses():
         if len(h) > H_NAME and h[H_NAME].strip():
-            horses.setdefault(h[H_NAME].strip(), h)
+            same_names.setdefault(h[H_NAME].strip(), []).append(h)
+    # 同じ馬名の馬が複数いるときは、レースの日に走れる馬（その日より前に生まれた馬のうち最も新しい馬）
+    horses = {n: record_owner_row(rows, race_date) for n, rows in same_names.items()}
 
     def _horse_info(name):
         h = horses.get(name)
