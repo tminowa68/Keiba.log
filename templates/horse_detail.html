@@ -5,9 +5,12 @@
 {% if section_errors %}
 <p class="section-error-note">一部の情報を読み込めませんでした（{{ section_errors|join('・') }}）。しばらくしてから再読み込みしてください。</p>
 {% endif %}
+{% if other_same_horses %}
+<p class="same-name-note">同じ馬名の別の馬：{% for o in other_same_horses %}<a href="{{ o.url }}">{{ horse[0] }}（{{ o.birth[:4] or '生年不明' }}年生{% if o.status %}・{{ o.status }}{% endif %}）</a>{% if not loop.last %}、{% endif %}{% endfor %}</p>
+{% endif %}
 <div class="entry-tabs mt-20">
-    <a href="/horse/{{ horse[0] }}/profile" class="tab-btn {% if active_tab == 'profile' %}active{% endif %}">プロフィール</a>
-    <a href="/horse/{{ horse[0] }}/races" class="tab-btn {% if active_tab == 'races' %}active{% endif %}">出走レース</a>
+    <a href="/horse/{{ horse[0] }}/profile{{ hid_q }}" class="tab-btn {% if active_tab == 'profile' %}active{% endif %}">プロフィール</a>
+    <a href="/horse/{{ horse[0] }}/races{{ hid_q }}" class="tab-btn {% if active_tab == 'races' %}active{% endif %}">出走レース</a>
 </div>
 
 {% if active_tab == 'profile' %}
@@ -66,7 +69,7 @@
                                     {{ horse[6] }}
                                 {% else %}
                                     {% if session.get('login') %}
-                                        <a href="/edit_horse/{{ horse[0] }}" class="action-link missing-info-link">[ 登録 ]</a>
+                                        <a href="/edit_horse/{{ horse[0] }}{{ hid_q }}" class="action-link missing-info-link">[ 登録 ]</a>
                                     {% endif %}    
                                 {% endif %}
                             </span>
@@ -92,7 +95,7 @@
                             {% endif %}
                         {% else %}
                             {% if session.get('login') %}
-                                <a href="/edit_horse/{{ horse[0] }}" class="action-link missing-info-link">[ 登録 ]</a>
+                                <a href="/edit_horse/{{ horse[0] }}{{ hid_q }}" class="action-link missing-info-link">[ 登録 ]</a>
                             {% endif %}
                         {% endif %}
                     </p>
@@ -104,7 +107,7 @@
                             {{ horse[12] }}
                         {% else %}
                             {% if session.get('login') %}
-                                <a href="/edit_horse/{{ horse[0] }}" class="action-link missing-info-link">[ 登録 ]</a>
+                                <a href="/edit_horse/{{ horse[0] }}{{ hid_q }}" class="action-link missing-info-link">[ 登録 ]</a>
                             {% endif %}
                         {% endif %}
                     </p>
@@ -572,6 +575,7 @@
         <div class="custom-modal-header">馬主変更情報の入力</div>
         <form method="POST" action="/save_change" autocomplete="off">
             <input type="hidden" name="horse_name" value="{{ horse[0] }}">
+            <input type="hidden" name="hid" value="{{ hid_q[5:] }}">
             <input type="hidden" name="change_type" value="馬主変更">
             
             <div class="form-group swap-group">
@@ -594,6 +598,7 @@
         <div class="custom-modal-header">転厩情報の入力</div>
         <form method="POST" action="/save_change" autocomplete="off">
             <input type="hidden" name="horse_name" value="{{ horse[0] }}">
+            <input type="hidden" name="hid" value="{{ hid_q[5:] }}">
             <input type="hidden" name="change_type" value="転厩">
             
             <div class="form-group">
