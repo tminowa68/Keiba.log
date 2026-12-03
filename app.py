@@ -6567,15 +6567,7 @@ def import_horses():
                         break
             if judgements and target_idx is None:
                 # 同じ馬名の別の馬（生年月日・父・母が違う）しかいない：Horsesシートの馬は書き換えない
-                # 見比べられるよう、取り込んだ値とシート上の同名馬の値を並べて表示する
-                # （保存時に並べ替えるので行番号は出さない）
-                def _desc(birth, sire, dam):
-                    return f"生年月日 {birth or '空欄'}・父 {sire or '空欄'}・母 {dam or '空欄'}"
-                cell = lambda r, c: str(r[c]).strip() if len(r) > c else ''
-                existing = "／".join(
-                    f"シート：{_desc(cell(rows[i], H_BIRTH), cell(rows[i], H_SIRE), cell(rows[i], H_DAM))}"
-                    for i, _ in judgements)
-                other_horses.append(f"{name}（取り込み：{_desc(h['birth'], h['sire'], h['dam'])}／{existing}）")
+                other_horses.append(name)
                 skipped += 1
                 continue
 
